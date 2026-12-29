@@ -1,12 +1,13 @@
-import 'dart:html' as html;
+import 'dart:js_interop';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:excel/excel.dart';
+import 'package:excel/excel.dart' hide Border;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:web/web.dart' as web;
 
 void main() => runApp(const WordSearchApp());
 
@@ -122,6 +123,9 @@ class WordSearchApp extends StatefulWidget {
 }
 
 class _WordSearchState extends State<WordSearchApp> {
+  static const maxUploadBytes = 10 * 1024 * 1024;
+  static const maxInputCharacters = 200000;
+  static const maxWordsPerWorkbook = 500;
   final title = TextEditingController(text: 'Word Search Workbook');
   final words = TextEditingController(
     text: 'APPLE\nBANANA\nORANGE\nGRAPE\nPEAR\nTIGER\nLION\nELEPHANT\nZEBRA\nPYTHON\nPUZZLE\nWORKBOOK\nSCHOOL\nTEACHER\nSTUDENT\nMATHS\nSCIENCE\nHISTORY\nREADING\nWRITING',
@@ -144,8 +148,15 @@ class _WordSearchState extends State<WordSearchApp> {
     if (result == null || result.files.single.bytes == null) return;
     final file = result.files.single;
     try {
+      if (file.bytes!.length > maxUploadBytes) {
+        throw Exception('That file is larger than the 10 MB upload limit.');
+      }
+      final extension = (file.extension ?? '').toLowerCase();
+      if (!const {'txt', 'csv', 'xlsx'}.contains(extension)) {
+        throw Exception('Only TXT, CSV, and XLSX files are supported.');
+      }
       List<String> loaded;
-      if ((file.extension ?? '').toLowerCase() == 'xlsx') {
+      if (extension == 'xlsx') {
         final book = Excel.decodeBytes(file.bytes!);
         loaded = [];
         for (final sheet in book.tables.values) {
@@ -173,9 +184,15 @@ class _WordSearchState extends State<WordSearchApp> {
 
   Future<void> generate() async {
     try {
+      if (words.text.length > maxInputCharacters) {
+        throw Exception('The word list is limited to 200,000 characters.');
+      }
       final clean = Generator.clean(rawWords);
       if (clean.isEmpty)
         throw Exception('Please enter or load at least one valid word.');
+      if (clean.length > maxWordsPerWorkbook) {
+        throw Exception('A workbook is limited to 500 words.');
+      }
       final gen = Generator(
         size: size,
         backwards: backwards,
@@ -190,15 +207,28 @@ class _WordSearchState extends State<WordSearchApp> {
           ),
         );
       final bytes = await buildPdf(puzzles);
-      final blob = html.Blob([bytes], 'application/pdf');
-      final url = html.Url.createObjectUrlFromBlob(blob);
-      html.AnchorElement(href: url)
-        ..setAttribute(
-          'download',
-          '${title.text.trim().replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_')}.pdf',
-        )
-        ..click();
-      html.Url.revokeObjectUrl(url);
+      final blob = web.Blob(
+        <JSAny>[bytes.toJS].toJS,
+        web.BlobPropertyBag(type: 'application/pdf'),
+      );
+      final url = web.URL.createObjectURL(blob);
+      var safeTitle = title.text
+          .trim()
+          .replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_')
+          .replaceAll(RegExp(r'_+'), '_')
+          .replaceAll(RegExp(r'^[_-]+|[_-]+$'), '');
+      if (safeTitle.length > 80) safeTitle = safeTitle.substring(0, 80);
+      final anchor = web.HTMLAnchorElement()
+        ..href = url
+        ..download =
+            '${safeTitle.isEmpty ? 'word_search_workbook' : safeTitle}.pdf';
+      anchor.click();
+      // Browser downloads begin asynchronously. Revoking the object URL
+      // immediately can leave an otherwise valid PDF empty in some browsers.
+      Future<void>.delayed(
+        const Duration(seconds: 2),
+        () => web.URL.revokeObjectURL(url),
+      );
       setState(
         () => status = 'Created PDF workbook with ${puzzles.length} puzzles',
       );
@@ -209,46 +239,44 @@ class _WordSearchState extends State<WordSearchApp> {
 
   Future<Uint8List> buildPdf(List<Puzzle> puzzles) async {
     final doc = pw.Document();
-    pw.Widget grid(Puzzle p, {bool answer = false}) => pw.Table(
-      children: p.grid
-          .asMap()
-          .entries
-          .map(
-            (row) => pw.TableRow(
-              children: row.value.asMap().entries.map((cell) {
-                final marked =
-                    answer &&
-                    p.placements.values.any(
-                      (x) => x.cells.contains(Point(row.key, cell.key)),
-                    );
-                return pw.Container(
-                  width: 27,
-                  height: 27,
-                  alignment: pw.Alignment.center,
-                  decoration: pw.BoxDecoration(
-                    border: pw.Border.all(width: .35),
-                    color: marked ? PdfColors.grey300 : null,
-                  ),
-                  child: pw.Text(
-                    cell.value,
-                    style: pw.TextStyle(
-                      fontSize: 10,
-                      color: marked ? PdfColors.red : PdfColors.black,
-                      fontWeight: pw.FontWeight.bold,
-                    ),
-                  ),
+    pw.Widget grid(Puzzle p, {bool answer = false}) => pw.Column(
+      mainAxisSize: pw.MainAxisSize.min,
+      children: p.grid.asMap().entries.map((row) {
+        final cellSize = min(27.0, 450.0 / p.grid.length);
+        final fontSize = max(5.0, min(10.0, cellSize * .38));
+        return pw.Row(
+          mainAxisSize: pw.MainAxisSize.min,
+          children: row.value.asMap().entries.map((cell) {
+            final marked =
+                answer &&
+                p.placements.values.any(
+                  (x) => x.cells.contains(Point(row.key, cell.key)),
                 );
-              }).toList(),
-            ),
-          )
-          .toList(),
+            return pw.Container(
+              width: cellSize,
+              height: cellSize,
+              alignment: pw.Alignment.center,
+              decoration: pw.BoxDecoration(
+                border: pw.Border.all(width: .35),
+                color: marked ? PdfColors.grey300 : PdfColors.white,
+              ),
+              child: pw.Text(
+                cell.value,
+                style: pw.TextStyle(
+                  fontSize: fontSize,
+                  color: marked ? PdfColors.red : PdfColors.black,
+                  fontWeight: pw.FontWeight.bold,
+                ),
+              ),
+            );
+          }).toList(),
+        );
+      }).toList(),
     );
     pw.Widget list(Puzzle p) => pw.Wrap(
       spacing: 22,
-      runSpacing: 5,
-      children: p.words
-          .map((w) => pw.SizedBox(width: 140, child: pw.Text(w)))
-          .toList(),
+      runSpacing: 7,
+      children: p.words.map((w) => pw.Text(w)).toList(),
     );
     doc.addPage(
       pw.Page(
@@ -322,111 +350,401 @@ class _WordSearchState extends State<WordSearchApp> {
     return doc.save();
   }
 
+  Widget _card({
+    required Widget child,
+    EdgeInsets padding = const EdgeInsets.all(22),
+  }) => Container(
+    padding: padding,
+    decoration: BoxDecoration(
+      color: Colors.white.withValues(alpha: .92),
+      borderRadius: BorderRadius.circular(28),
+      border: Border.all(color: const Color(0xFFE7E2FF)),
+      boxShadow: const [
+        BoxShadow(
+          color: Color(0x120B0830),
+          blurRadius: 24,
+          offset: Offset(0, 10),
+        ),
+      ],
+    ),
+    child: child,
+  );
+
+  Widget _toggle(
+    String label,
+    bool value,
+    ValueChanged<bool> onChanged,
+    IconData icon,
+  ) => FilterChip(
+    avatar: Icon(icon, size: 17),
+    label: Text(label),
+    selected: value,
+    onSelected: onChanged,
+    showCheckmark: false,
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+  );
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: 'Word Search Workbook Pro',
     theme: ThemeData(
-      colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
       useMaterial3: true,
+      fontFamily: 'Arial',
+      scaffoldBackgroundColor: const Color(0xFFF7F5FF),
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xFF635BFF),
+        brightness: Brightness.light,
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: const Color(0xFFFBFAFF),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: const BorderSide(color: Color(0xFFE7E2FF)),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: const BorderSide(color: Color(0xFFE7E2FF)),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: const BorderSide(color: Color(0xFF635BFF), width: 2),
+        ),
+      ),
     ),
     home: Scaffold(
-      appBar: AppBar(title: const Text('Word Search Workbook Pro')),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1050),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: ListView(
-              children: [
-                TextField(
-                  controller: title,
-                  decoration: const InputDecoration(
-                    labelText: 'Workbook title',
-                  ),
-                ),
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 18,
-                  runSpacing: 10,
-                  children: [
-                    DropdownButton<int>(
-                      value: size,
-                      items: [
-                        for (var n = 8; n <= 30; n++)
-                          DropdownMenuItem(
-                            value: n,
-                            child: Text('Grid size: $n'),
-                          ),
-                      ],
-                      onChanged: (v) => setState(() => size = v!),
-                    ),
-                    DropdownButton<int>(
-                      value: perPuzzle,
-                      items: [
-                        for (var n = 5; n <= 40; n++)
-                          DropdownMenuItem(
-                            value: n,
-                            child: Text('Words per puzzle: $n'),
-                          ),
-                      ],
-                      onChanged: (v) => setState(() => perPuzzle = v!),
-                    ),
-                    FilterChip(
-                      label: const Text('Allow backwards'),
-                      selected: backwards,
-                      onSelected: (v) => setState(() => backwards = v),
-                    ),
-                    FilterChip(
-                      label: const Text('Allow diagonals'),
-                      selected: diagonal,
-                      onSelected: (v) => setState(() => diagonal = v),
-                    ),
-                    FilterChip(
-                      label: const Text('Teacher answer keys'),
-                      selected: teacher,
-                      onSelected: (v) => setState(() => teacher = v),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 12,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: loadList,
-                      icon: const Icon(Icons.upload_file),
-                      label: const Text('Load TXT/CSV/XLSX'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () => words.clear(),
-                      icon: const Icon(Icons.clear),
-                      label: const Text('Clear words'),
-                    ),
-                    FilledButton.icon(
-                      onPressed: generate,
-                      icon: const Icon(Icons.picture_as_pdf),
-                      label: const Text('Generate PDF workbook'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: words,
-                  minLines: 14,
-                  maxLines: 24,
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    labelText: 'Words (one per line or comma separated)',
-                    alignLabelWithHint: true,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Text(status, style: Theme.of(context).textTheme.bodySmall),
-              ],
+      body: Stack(
+        children: [
+          Positioned(
+            top: -100,
+            right: -70,
+            child: Container(
+              width: 300,
+              height: 300,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color(0x22FFB84D),
+              ),
             ),
           ),
-        ),
+          Positioned(
+            bottom: -130,
+            left: -100,
+            child: Container(
+              width: 360,
+              height: 360,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color(0x22635BFF),
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1180),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 32),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final wide = constraints.maxWidth > 900;
+                      final intro = Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 58,
+                            height: 58,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF17142F),
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: const Icon(
+                              Icons.auto_awesome,
+                              color: Color(0xFFFFC857),
+                              size: 30,
+                            ),
+                          ),
+                          const SizedBox(width: 16),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'WORD SEARCH LAB',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 2.2,
+                                    color: Color(0xFF635BFF),
+                                  ),
+                                ),
+                                SizedBox(height: 4),
+                                Text(
+                                  'Make puzzles. Stir brains.',
+                                  style: TextStyle(
+                                    fontSize: 34,
+                                    fontWeight: FontWeight.w900,
+                                    color: Color(0xFF17142F),
+                                    height: 1.05,
+                                  ),
+                                ),
+                                SizedBox(height: 7),
+                                Text(
+                                  'A playful workbook generator for curious minds and professional puzzle gremlins.',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    color: Color(0xFF65617A),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      );
+                      final settings = _card(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '01  SET THE VIBE',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 1.4,
+                                color: Color(0xFF635BFF),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            TextField(
+                              controller: title,
+                              decoration: const InputDecoration(
+                                labelText: 'Workbook title',
+                                prefixIcon: Icon(Icons.title),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                DropdownButtonFormField<int>(
+                                  value: size,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Grid size',
+                                    prefixIcon: Icon(Icons.grid_4x4),
+                                  ),
+                                  items: [
+                                    for (var n = 8; n <= 30; n++)
+                                      DropdownMenuItem(
+                                        value: n,
+                                        child: Text('$n × $n'),
+                                      ),
+                                  ],
+                                  onChanged: (v) => setState(() => size = v!),
+                                ),
+                                DropdownButtonFormField<int>(
+                                  value: perPuzzle,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Words per puzzle',
+                                    prefixIcon: Icon(
+                                      Icons.format_list_numbered,
+                                    ),
+                                  ),
+                                  items: [
+                                    for (var n = 5; n <= 40; n++)
+                                      DropdownMenuItem(
+                                        value: n,
+                                        child: Text('$n words'),
+                                      ),
+                                  ],
+                                  onChanged: (v) =>
+                                      setState(() => perPuzzle = v!),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 16),
+                            const Text(
+                              'Puzzle physics',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF17142F),
+                              ),
+                            ),
+                            const SizedBox(height: 9),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                _toggle(
+                                  'Backwards',
+                                  backwards,
+                                  (v) => setState(() => backwards = v),
+                                  Icons.sync_alt,
+                                ),
+                                _toggle(
+                                  'Diagonals',
+                                  diagonal,
+                                  (v) => setState(() => diagonal = v),
+                                  Icons.call_made,
+                                ),
+                                _toggle(
+                                  'Answer keys',
+                                  teacher,
+                                  (v) => setState(() => teacher = v),
+                                  Icons.school,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      );
+                      final wordEditor = _card(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    '02  LOAD YOUR WORDS',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: 1.4,
+                                      color: Color(0xFF635BFF),
+                                    ),
+                                  ),
+                                ),
+                                const Text(
+                                  'one per line or comma-separated',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: Color(0xFF8A86A1),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 16),
+                            TextField(
+                              controller: words,
+                              minLines: wide ? 18 : 12,
+                              maxLines: wide ? 22 : 18,
+                              decoration: const InputDecoration(
+                                hintText: 'TYPE YOUR WORDS HERE…',
+                                alignLabelWithHint: true,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                FilledButton.icon(
+                                  onPressed: loadList,
+                                  icon: const Icon(Icons.upload_file),
+                                  label: const Text('Import list'),
+                                ),
+                                OutlinedButton.icon(
+                                  onPressed: () => words.clear(),
+                                  icon: const Icon(Icons.close),
+                                  label: const Text('Clear'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      );
+                      final action = _card(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 22,
+                          vertical: 18,
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 42,
+                              height: 42,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFFC857),
+                                borderRadius: BorderRadius.circular(13),
+                              ),
+                              child: const Icon(
+                                Icons.bolt,
+                                color: Color(0xFF17142F),
+                              ),
+                            ),
+                            const SizedBox(width: 13),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'Ready to make some brain candy?',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w900,
+                                      color: Color(0xFF17142F),
+                                    ),
+                                  ),
+                                  Text(
+                                    status,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      color: Color(0xFF716C86),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            FilledButton.icon(
+                              onPressed: generate,
+                              icon: const Icon(Icons.picture_as_pdf),
+                              label: const Text('Generate PDF'),
+                            ),
+                          ],
+                        ),
+                      );
+                      return ListView(
+                        children: [
+                          intro,
+                          const SizedBox(height: 28),
+                          if (wide)
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(child: settings),
+                                const SizedBox(width: 18),
+                                Expanded(child: wordEditor),
+                              ],
+                            )
+                          else ...[
+                            settings,
+                            const SizedBox(height: 18),
+                            wordEditor,
+                          ],
+                          const SizedBox(height: 18),
+                          action,
+                          const SizedBox(height: 18),
+                          const Center(
+                            child: Text(
+                              'BUILT FOR BIG IDEAS • NO BACKEND • YOUR WORDS STAY LOCAL',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 1.2,
+                                color: Color(0xFF9B96B2),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     ),
   );
