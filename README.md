@@ -14,7 +14,7 @@ flutter run -d chrome
 ## Build for Azure Static Website
 
 ```bash
-flutter build web --release
+flutter build web --release --no-web-resources-cdn
 ```
 
 Upload the contents of `build/web` to the `$web` container of an Azure Storage
