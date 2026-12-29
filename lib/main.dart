@@ -140,15 +140,15 @@ class _WordSearchState extends State<WordSearchApp> {
       .where((e) => e.isNotEmpty)
       .toList();
   Future<void> loadList() async {
-    final result = await FilePicker.platform.pickFiles(
-      withData: true,
+    final result = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['txt', 'csv', 'xlsx'],
     );
-    if (result == null || result.files.single.bytes == null) return;
-    final file = result.files.single;
+    if (result.isEmpty) return;
+    final file = result.single;
     try {
-      if (file.bytes!.length > maxUploadBytes) {
+      final bytes = await file.readAsBytes();
+      if (bytes.length > maxUploadBytes) {
         throw Exception('That file is larger than the 10 MB upload limit.');
       }
       final extension = (file.extension ?? '').toLowerCase();
@@ -157,7 +157,7 @@ class _WordSearchState extends State<WordSearchApp> {
       }
       List<String> loaded;
       if (extension == 'xlsx') {
-        final book = Excel.decodeBytes(file.bytes!);
+        final book = Excel.decodeBytes(bytes);
         loaded = [];
         for (final sheet in book.tables.values) {
           for (final row in sheet.rows) {
@@ -167,7 +167,7 @@ class _WordSearchState extends State<WordSearchApp> {
           }
         }
       } else {
-        loaded = String.fromCharCodes(file.bytes!)
+        loaded = String.fromCharCodes(bytes)
             .replaceFirst('\uFEFF', '')
             .split(RegExp(r'[,\r\n]+'))
             .where((e) => e.trim().isNotEmpty && !e.trim().startsWith('#'))
